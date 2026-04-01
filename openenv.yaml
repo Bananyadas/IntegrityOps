@@ -1,0 +1,49 @@
+name: meta-integrityops-env
+version: 0.1.0
+description: >
+  A real-world moderation operations environment where an agent handles a live
+  queue of content cases under uncertainty, virality pressure, and limited review budget.
+
+entrypoint:
+  type: http
+  base_path: /
+  endpoints:
+    health: /health
+    reset: /reset
+    step: /step
+    state: /state
+
+environment:
+  domain: content_moderation
+  interaction_style: gym_like
+  api:
+    methods:
+      - reset
+      - step
+      - state
+
+tasks:
+  - easy_obvious_violation
+  - medium_borderline_case
+  - hard_coordinated_harm
+
+action_space:
+  fields:
+    - case_id: string
+    - action_type: enum[select_case, request_context, remove, warn, downrank, escalate, ignore, close_case]
+    - confidence: float[0,1]
+    - reason: string
+
+observation_space:
+  fields:
+    - episode_id: string
+    - task_id: string
+    - active_case_id: string|null
+    - queue: list
+    - queue_pressure: enum[low, medium, high]
+    - remaining_review_budget: integer
+    - remaining_escalation_budget: integer
+    - time_step: integer
+    - policy_snippets: list[string]
+    - recent_actions: list[string]
+    - message: string
