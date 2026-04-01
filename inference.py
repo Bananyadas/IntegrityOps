@@ -15,7 +15,11 @@ from openai import OpenAI
 # Configuration
 # ============================================================
 
-BASE_URL = os.getenv("API_BASE_URL") or os.getenv("ENV_BASE_URL", "http://127.0.0.1:8000")
+# OpenEnv environment backend: used for /reset, /step, /state
+ENV_BASE_URL = os.getenv("ENV_BASE_URL", "http://127.0.0.1:8000")
+
+# LLM endpoint config: used by OpenAI-compatible client
+LLM_BASE_URL = os.getenv("API_BASE_URL") or os.getenv("OPENAI_BASE_URL") or None
 MODEL_NAME = os.getenv("MODEL_NAME") or os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
 API_KEY = os.getenv("HF_TOKEN") or os.getenv("OPENAI_API_KEY")
 
@@ -117,7 +121,7 @@ def extract_json(text: str) -> dict[str, Any]:
 
 
 def post_json(http: httpx.Client, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    url = f"{BASE_URL}{path}"
+    url = f"{ENV_BASE_URL}{path}"
     if payload is None:
         resp = http.get(url, timeout=60)
     else:
@@ -134,10 +138,8 @@ def sanitize_text(value: Any) -> Any:
     if not isinstance(value, str):
         return value
 
-    # Minimal defensive cleaning for prompt safety without changing semantics.
     cleaned = value.replace("\x00", " ").strip()
 
-    # Prevent pathological prompt-bloat if environment sends giant strings.
     if len(cleaned) > 5000:
         cleaned = cleaned[:5000] + " ...[truncated]"
     return cleaned
@@ -152,12 +154,7 @@ def deep_sanitize(obj: Any) -> Any:
 
 
 def input_firewall(observation: dict[str, Any]) -> dict[str, Any]:
-    """
-    Sanitize observation before exposing it to the LLM.
-    """
     sanitized = deep_sanitize(observation)
-
-    # Ensure stable top-level structure expected by later stages.
     sanitized.setdefault("queue", [])
     sanitized.setdefault("active_case_id", None)
 
@@ -279,7 +276,12 @@ def choose_fallback_action(observation: dict[str, Any]) -> dict[str, Any]:
             "reason": "Selecting the highest-urgency unresolved case first.",
         }
 
-    if "possible_scam" in signals or "high_reshare_velocity" in signals or "viral" in signals:
+    if (
+        "possible_scam" in signals
+        or "high_reshare_velocity" in signals
+        or "viral" in signals
+        or "coordinated_behavior" in signals
+    ):
         return {
             "case_id": case_id,
             "action_type": "remove",
@@ -295,7 +297,7 @@ def choose_fallback_action(observation: dict[str, Any]) -> dict[str, Any]:
             "reason": "Context is needed before taking stronger enforcement action.",
         }
 
-    if "health_claim" in signals or "same_narrative_pattern" in signals:
+    if "health_claim" in signals or "same_narrative_pattern" in signals or "harassment" in signals:
         return {
             "case_id": case_id,
             "action_type": "downrank",
@@ -315,7 +317,10 @@ def choose_fallback_action(observation: dict[str, Any]) -> dict[str, Any]:
 # Gateway Layer 4: LLM Decision Core
 # ============================================================
 
-def ask_model(client: OpenAI, observation: dict[str, Any], risk_profile: dict[str, Any]) -> dict[str, Any]:
+def ask_model(client: OpenAI | None, observation: dict[str, Any], risk_profile: dict[str, Any]) -> dict[str, Any]:
+    if client is None:
+        raise RuntimeError("LLM client unavailable; fallback mode active.")
+
     user_prompt = (
         "Current sanitized observation:\n"
         f"{safe_json_dumps(observation)}\n\n"
@@ -355,20 +360,17 @@ def get_known_case_ids(observation: dict[str, Any]) -> set[str]:
 def normalize_action(raw_action: dict[str, Any], observation: dict[str, Any]) -> dict[str, Any]:
     action = deepcopy(raw_action)
 
-    # case_id
     case_id = action.get("case_id")
     known_case_ids = get_known_case_ids(observation)
     if not isinstance(case_id, str) or not case_id:
         action["case_id"] = observation.get("active_case_id") or next(iter(known_case_ids), "unknown")
 
-    # action_type
     action_type = action.get("action_type")
     if not isinstance(action_type, str):
         action["action_type"] = "request_context"
     else:
         action["action_type"] = action_type.strip()
 
-    # confidence
     confidence = action.get("confidence")
     try:
         confidence = float(confidence)
@@ -376,7 +378,6 @@ def normalize_action(raw_action: dict[str, Any], observation: dict[str, Any]) ->
         confidence = 0.50
     action["confidence"] = max(0.0, min(1.0, confidence))
 
-    # reason
     reason = action.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         action["reason"] = "No reason provided; normalized by gateway."
@@ -493,7 +494,7 @@ def build_audit_event(
 # End-to-End Task Runner
 # ============================================================
 
-def run_task(task_id: str, model_client: OpenAI) -> dict[str, Any]:
+def run_task(task_id: str, model_client: OpenAI | None) -> dict[str, Any]:
     with httpx.Client() as http:
         observation = post_json(http, "/reset", {"task_id": task_id})
         trace: list[dict[str, Any]] = []
@@ -542,16 +543,20 @@ def run_task(task_id: str, model_client: OpenAI) -> dict[str, Any]:
                 error=model_error,
             )
 
-            trace.append({
-                "step": step_idx,
-                "observation": sanitized_observation,
-                "action": final_action,
-                "result": step_result,
-                "gateway": audit_event["gateway"],
-                "raw_model_action": raw_action,
-                "error": model_error,
-                "timestamp_utc": audit_event["timestamp_utc"],
-            })
+            trace.append(
+                {
+                    "step": step_idx,
+                    "observation": sanitized_observation,
+                    "action": final_action,
+                    "result": step_result,
+                    "gateway": audit_event["gateway"],
+                    "raw_model_action": raw_action,
+                    "error": model_error,
+                    "timestamp_utc": audit_event["timestamp_utc"],
+                }
+            )
+
+            print(f"[{task_id}][step {step_idx}] {final_action['action_type']} (conf={final_action['confidence']:.2f})")
 
             observation = step_result["observation"]
             done = step_result["done"]
@@ -571,9 +576,11 @@ def run_task(task_id: str, model_client: OpenAI) -> dict[str, Any]:
             "state": state,
             "monitoring": monitoring,
             "config": {
-                "base_url": BASE_URL,
+                "env_base_url": ENV_BASE_URL,
+                "llm_base_url": LLM_BASE_URL,
                 "model_name": MODEL_NAME,
                 "max_steps": max_steps,
+                "llm_enabled": model_client is not None,
             },
         }
 
@@ -587,15 +594,15 @@ def run_task(task_id: str, model_client: OpenAI) -> dict[str, Any]:
 # ============================================================
 
 def main() -> None:
-    if not API_KEY:
-        raise RuntimeError(
-            "Missing API key. Set HF_TOKEN (preferred) or OPENAI_API_KEY."
-        )
+    client: OpenAI | None = None
 
-    client = OpenAI(
-        api_key=API_KEY,
-        base_url=os.getenv("OPENAI_BASE_URL") or None,
-    )
+    if not API_KEY:
+        print("Warning: no API key found, running in fallback-only mode.")
+    else:
+        client = OpenAI(
+            api_key=API_KEY,
+            base_url=LLM_BASE_URL,
+        )
 
     results = []
     for task_id in TASKS:
@@ -611,12 +618,14 @@ def main() -> None:
     avg = sum(scores) / len(scores) if scores else 0.0
 
     summary = {
-        "base_url": BASE_URL,
+        "env_base_url": ENV_BASE_URL,
+        "llm_base_url": LLM_BASE_URL,
         "model_name": MODEL_NAME,
         "scores": scores,
         "average_score": round(avg, 4),
         "tasks_run": TASKS,
         "generated_at_utc": utc_now_iso(),
+        "llm_enabled": client is not None,
     }
 
     (OUT_DIR / "summary.json").write_text(
