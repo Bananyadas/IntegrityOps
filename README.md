@@ -119,7 +119,6 @@ The system is evaluated across multiple dimensions:
 - **Calibration Quality**
 - **Fairness**
 - **Efficiency**
-
 ---
 
 ## 🛠️ Setup & Usage
