@@ -18,5 +18,8 @@ dependencies = [
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[project.scripts]
+server = "server.app:main"
+
 [tool.setuptools]
 packages = ["env", "env.tasks"]
