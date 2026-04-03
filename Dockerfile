@@ -5,12 +5,16 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
-COPY pyproject.toml README.md /app/
-COPY env /app/env
-COPY app.py baseline.py openenv.yaml /app/
+COPY . /app/
 
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -e .
+    pip install --no-cache-dir \
+      "pydantic>=2.7" \
+      "fastapi>=0.115" \
+      "uvicorn>=0.30" \
+      "openenv-core>=0.2.2" \
+      "httpx>=0.27" \
+      "openai>=1.40.0"
 
 EXPOSE 8000
 
