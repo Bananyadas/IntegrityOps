@@ -22,4 +22,4 @@ build-backend = "setuptools.build_meta"
 server = "server.app:main"
 
 [tool.setuptools]
-packages = ["env", "env.tasks"]
+packages = ["env", "env.tasks", "server"]
