@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from env.environment import IntegrityOpsEnv
 from env.grader import grade_episode
 from env.models import ModerationAction, QueueObservation, StepResultModel, EnvironmentState
+from typing import Optional
 
 
 app = FastAPI(
@@ -18,7 +19,7 @@ ENV = IntegrityOpsEnv()
 
 
 class ResetRequest(BaseModel):
-    task_id: str = Field(default="easy_obvious_violation")
+    task_id: Optional[str] = Field(default="easy_obvious_violation")
 
 
 class StateResponse(BaseModel):
@@ -37,9 +38,12 @@ def tasks() -> dict:
 
 
 @app.post("/reset", response_model=QueueObservation)
-def reset(request: ResetRequest) -> QueueObservation:
+def reset(request: Optional[ResetRequest] = None) -> QueueObservation:
     try:
-        return ENV.reset(task_id=request.task_id)
+        task_id = "easy_obvious_violation"
+        if request is not None and request.task_id:
+            task_id = request.task_id
+        return ENV.reset(task_id=task_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
