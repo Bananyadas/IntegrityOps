@@ -1,0 +1,6 @@
+httpx
+openai
+pydantic
+fastapi
+uvicorn
+openenv-core
