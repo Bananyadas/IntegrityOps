@@ -1,6 +1,6 @@
-httpx
-openai
-pydantic
-fastapi
-uvicorn
-openenv-core
+httpx==0.27.2
+openai==2.7.2
+pydantic==2.11.3
+fastapi==0.115.12
+uvicorn==0.34.0
+openenv-core==0.2.2

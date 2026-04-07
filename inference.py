@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
+import shlex
+import subprocess
+import time
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +21,10 @@ from openai import OpenAI
 
 # OpenEnv environment backend: used for /reset, /step, /state
 ENV_BASE_URL = os.getenv("ENV_BASE_URL", "http://127.0.0.1:8000")
+
+# Optional command to start the backend if it is not already running
+ENV_START_CMD = os.getenv("ENV_START_CMD", "uv run server")
+ENV_START_TIMEOUT_SEC = int(os.getenv("ENV_START_TIMEOUT_SEC", "30"))
 
 # LLM endpoint config: used by OpenAI-compatible client
 LLM_BASE_URL = os.getenv("API_BASE_URL") or os.getenv("OPENAI_BASE_URL") or None
@@ -90,6 +98,75 @@ Return ONLY strict JSON in this exact schema:
 }
 """
 
+# ============================================================
+# Backend bootstrap / readiness
+# ============================================================
+
+_SERVER_PROCESS: subprocess.Popen | None = None
+
+
+def is_env_ready(http: httpx.Client) -> bool:
+    try:
+        resp = http.get(f"{ENV_BASE_URL}/state", timeout=2)
+        return resp.status_code < 500
+    except Exception:
+        return False
+
+
+def stop_env_server() -> None:
+    global _SERVER_PROCESS
+    if _SERVER_PROCESS is not None:
+        try:
+            _SERVER_PROCESS.terminate()
+            _SERVER_PROCESS.wait(timeout=5)
+        except Exception:
+            try:
+                _SERVER_PROCESS.kill()
+            except Exception:
+                pass
+        finally:
+            _SERVER_PROCESS = None
+
+
+def ensure_env_running() -> bool:
+    global _SERVER_PROCESS
+
+    try:
+        with httpx.Client() as http:
+            if is_env_ready(http):
+                print(f"[INFO] Backend already running at {ENV_BASE_URL}")
+                return True
+    except Exception:
+        pass
+
+    try:
+        print(f"[INFO] Backend not reachable. Starting with: {ENV_START_CMD}")
+        _SERVER_PROCESS = subprocess.Popen(
+            shlex.split(ENV_START_CMD),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        print(f"[WARNING] Could not start backend: {type(exc).__name__}: {exc}")
+        _SERVER_PROCESS = None
+        return False
+
+    atexit.register(stop_env_server)
+
+    for _ in range(ENV_START_TIMEOUT_SEC):
+        time.sleep(1)
+        try:
+            with httpx.Client() as http:
+                if is_env_ready(http):
+                    print(f"[INFO] Backend started successfully at {ENV_BASE_URL}")
+                    return True
+        except Exception:
+            pass
+
+    print("[WARNING] Backend did not become ready in time.")
+    stop_env_server()
+    return False
+
 
 # ============================================================
 # Utilities
@@ -122,12 +199,15 @@ def extract_json(text: str) -> dict[str, Any]:
 
 def post_json(http: httpx.Client, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     url = f"{ENV_BASE_URL}{path}"
-    if payload is None:
-        resp = http.get(url, timeout=60)
-    else:
-        resp = http.post(url, json=payload, timeout=60)
-    resp.raise_for_status()
-    return resp.json()
+    try:
+        if payload is None:
+            resp = http.get(url, timeout=60)
+        else:
+            resp = http.post(url, json=payload, timeout=60)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as exc:
+        raise RuntimeError(f"Request failed for {url}: {type(exc).__name__}: {exc}") from exc
 
 
 # ============================================================
@@ -494,9 +574,52 @@ def build_audit_event(
 # End-to-End Task Runner
 # ============================================================
 
-def run_task(task_id: str, model_client: OpenAI | None) -> dict[str, Any]:
+def run_task(task_id: str, model_client: OpenAI | None, env_available: bool) -> dict[str, Any]:
+    if not env_available:
+        print(f"[INFO] ENV unavailable. Returning safe fallback result for {task_id}.")
+        output = {
+            "task_id": task_id,
+            "trace": [],
+            "final_grade": {"final_score": 0.0},
+            "state": {},
+            "monitoring": {"anomaly_flags": ["env_unavailable"]},
+            "config": {
+                "env_base_url": ENV_BASE_URL,
+                "llm_base_url": LLM_BASE_URL,
+                "model_name": MODEL_NAME,
+                "max_steps": MAX_STEPS_BY_TASK[task_id],
+                "llm_enabled": model_client is not None,
+                "fallback_mode": True,
+            },
+        }
+        out_path = OUT_DIR / f"{task_id}.json"
+        out_path.write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
+        return output
+
     with httpx.Client() as http:
-        observation = post_json(http, "/reset", {"task_id": task_id})
+        try:
+            observation = post_json(http, "/reset", {"task_id": task_id})
+        except Exception as exc:
+            print(f"[WARNING] Could not reset task {task_id}: {exc}")
+            output = {
+                "task_id": task_id,
+                "trace": [],
+                "final_grade": {"final_score": 0.0},
+                "state": {},
+                "monitoring": {"anomaly_flags": ["reset_failed"]},
+                "config": {
+                    "env_base_url": ENV_BASE_URL,
+                    "llm_base_url": LLM_BASE_URL,
+                    "model_name": MODEL_NAME,
+                    "max_steps": MAX_STEPS_BY_TASK[task_id],
+                    "llm_enabled": model_client is not None,
+                    "fallback_mode": True,
+                },
+            }
+            out_path = OUT_DIR / f"{task_id}.json"
+            out_path.write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
+            return output
+
         trace: list[dict[str, Any]] = []
         done = False
         step_idx = 0
@@ -524,9 +647,15 @@ def run_task(task_id: str, model_client: OpenAI | None) -> dict[str, Any]:
                 post_error = f"step_error: {type(exc).__name__}: {exc}"
                 safe_fallback = choose_fallback_action(sanitized_observation)
                 safe_fallback, fallback_filter_info = output_safety_filter(safe_fallback, sanitized_observation)
-                step_result = post_json(http, "/step", safe_fallback)
-                final_action = safe_fallback
-                output_filter_info = fallback_filter_info
+
+                try:
+                    step_result = post_json(http, "/step", safe_fallback)
+                    final_action = safe_fallback
+                    output_filter_info = fallback_filter_info
+                except Exception as exc2:
+                    print(f"[WARNING] Step failed twice for {task_id}: {exc2}")
+                    break
+
                 if model_error:
                     model_error = f"{model_error} | {post_error}"
                 else:
@@ -563,9 +692,13 @@ def run_task(task_id: str, model_client: OpenAI | None) -> dict[str, Any]:
             final_grade = step_result.get("info", {}).get("final_grade")
             step_idx += 1
 
-        state = post_json(http, "/state", None)
+        try:
+            state = post_json(http, "/state", None)
+        except Exception:
+            state = {}
+
         if final_grade is None:
-            final_grade = state.get("grade")
+            final_grade = state.get("grade", {"final_score": 0.0})
 
         monitoring = analyze_behavior(trace)
 
@@ -581,6 +714,7 @@ def run_task(task_id: str, model_client: OpenAI | None) -> dict[str, Any]:
                 "model_name": MODEL_NAME,
                 "max_steps": max_steps,
                 "llm_enabled": model_client is not None,
+                "fallback_mode": False,
             },
         }
 
@@ -597,16 +731,18 @@ def main() -> None:
     client: OpenAI | None = None
 
     if not API_KEY:
-        print("Warning: no API key found, running in fallback-only mode.")
+        print("Warning: no API key found, running in fallback-only LLM mode.")
     else:
         client = OpenAI(
             api_key=API_KEY,
             base_url=LLM_BASE_URL,
         )
 
+    env_available = ensure_env_running()
+
     results = []
     for task_id in TASKS:
-        result = run_task(task_id, client)
+        result = run_task(task_id, client, env_available)
         results.append(result)
         print(f"{task_id}: {result['final_grade']}")
 
@@ -626,6 +762,7 @@ def main() -> None:
         "tasks_run": TASKS,
         "generated_at_utc": utc_now_iso(),
         "llm_enabled": client is not None,
+        "env_available": env_available,
     }
 
     (OUT_DIR / "summary.json").write_text(
